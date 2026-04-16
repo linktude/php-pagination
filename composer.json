@@ -1,0 +1,41 @@
+{
+  "name": "timefrontiers/php-pagination",
+  "description": "PHP pagination trait for database objects and collections",
+  "keywords": ["php", "pagination", "trait", "database", "orm"],
+  "homepage": "https://github.com/timefrontiers/php-pagination",
+  "type": "library",
+  "license": "MIT",
+  "authors": [
+    {
+      "name": "Ikechukwu Okalia",
+      "email": "consult@ikechukwuokalia.dev",
+      "homepage": "https://ikechukwuokalia.dev",
+      "role": "developer"
+    },
+    {
+      "name": "Time Frontiers Ltd",
+      "email": "git@timefrontiers.com",
+      "homepage": "https://git.timefrontiers.com",
+      "role": "developer"
+    }
+  ],
+  "require": {
+    "php": ">=8.1"
+  },
+  "require-dev": {
+    "phpunit/phpunit": "^10.0"
+  },
+  "autoload": {
+    "psr-4": {
+      "TimeFrontiers\\Helper\\": "src/Helper/"
+    }
+  },
+  "autoload-dev": {
+    "psr-4": {
+      "TimeFrontiers\\Helper\\Tests\\": "tests/"
+    }
+  },
+  "scripts": {
+    "test": "phpunit"
+  }
+}
