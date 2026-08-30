@@ -4,432 +4,440 @@ declare(strict_types=1);
 
 namespace TimeFrontiers\Helper;
 
+use InvalidArgumentException;
+use LengthException;
+
 /**
- * Pagination trait for database objects and collections.
+ * Bounded, transport-neutral pagination calculations and metadata.
  *
- * Provides pagination calculations and metadata for query results.
- * Designed to work with DatabaseObject and Multiform traits.
- *
- * @example
- * ```php
- * class User {
- *   use DatabaseObject, Pagination;
- * }
- *
- * $users = User::findAll();
- * $users->setPage(2)->setPerPage(25);
- *
- * // In query
- * $sql = "SELECT * FROM users LIMIT {$this->perPage()} OFFSET {$this->offset()}";
- *
- * // For UI
- * echo "Showing {$this->itemStart()}-{$this->itemEnd()} of {$this->totalCount()}";
- * ```
+ * Canonical state is prefixed with $_pagination_ to reduce trait composition
+ * collisions. Deprecated aliases keep released 1.x consumers executable.
  */
 trait Pagination {
 
-  protected int $_current_page = 1;
-  protected int $_per_page = 20;
+  public const MAX_MATERIALIZED_PAGES = 1000;
+
+  protected int $_pagination_requested_page = PaginationInput::DEFAULT_PAGE;
+  protected int $_pagination_current_page = PaginationInput::DEFAULT_PAGE;
+  protected int $_pagination_per_page = PaginationInput::DEFAULT_PER_PAGE;
+  protected int $_pagination_max_per_page = PaginationInput::DEFAULT_MAX_PER_PAGE;
+  protected int $_pagination_total_count = 0;
+
+  /**
+   * @deprecated 1.1 compatibility aliases for released consumers. These are
+   * synchronized by the public API and must not be written directly.
+   */
+  protected int $_current_page = PaginationInput::DEFAULT_PAGE;
+  protected int $_per_page = PaginationInput::DEFAULT_PER_PAGE;
   protected int $_total_count = 0;
 
-  // =========================================================================
-  // Setters
-  // =========================================================================
-
-  /**
-   * Set the current page number.
-   *
-   * @param int $page Page number (1-indexed).
-   * @return static
-   */
-  public function setPage(int $page):static {
-    $this->_current_page = \max(1, $page);
+  /** Apply a validated input DTO atomically. */
+  public function applyPagination(PaginationInput $input):static {
+    $this->_pagination_max_per_page = $input->maxPerPage;
+    $this->_pagination_per_page = $input->perPage;
+    $this->_pagination_requested_page = $input->page;
+    $this->_paginationSyncCurrentPage();
     return $this;
   }
 
   /**
-   * Set items per page.
+   * Configure from an explicit input map. Request globals are never consulted.
    *
-   * @param int $per_page Items per page (min: 1, max: 1000).
-   * @return static
+   * @param array<string, mixed> $values
    */
-  public function setPerPage(int $per_page):static {
-    $this->_per_page = \max(1, \min(1000, $per_page));
-    return $this;
-  }
-
-  /**
-   * Set total item count.
-   *
-   * @param int $count Total number of items.
-   * @return static
-   */
-  public function setTotalCount(int $count):static {
-    $this->_total_count = \max(0, $count);
-    return $this;
-  }
-
-  /**
-   * Configure pagination from request parameters.
-   *
-   * @param string $page_key Query parameter for page (default: 'page').
-   * @param string $per_page_key Query parameter for per_page (default: 'per_page').
-   * @param int $default_per_page Default items per page.
-   * @return static
-   */
-  public function fromRequest(
+  public function fromArray(
+    array $values,
     string $page_key = 'page',
     string $per_page_key = 'per_page',
-    int $default_per_page = 20
+    int $default_per_page = PaginationInput::DEFAULT_PER_PAGE,
+    int $max_per_page = PaginationInput::DEFAULT_MAX_PER_PAGE
   ):static {
-    $page = (int)($_GET[$page_key] ?? $_POST[$page_key] ?? 1);
-    $per_page = (int)($_GET[$per_page_key] ?? $_POST[$per_page_key] ?? $default_per_page);
+    return $this->applyPagination(PaginationInput::fromArray(
+      $values,
+      $page_key,
+      $per_page_key,
+      PaginationInput::DEFAULT_PAGE,
+      $default_per_page,
+      $max_per_page
+    ));
+  }
 
-    $this->setPage($page);
-    $this->setPerPage($per_page);
-
+  /** Set and retain the requested 1-based page. */
+  public function setPage(int $page):static {
+    PaginationInput::assertOffsetSafe($page, $this->_pagination_per_page);
+    $this->_pagination_requested_page = $page;
+    $this->_paginationSyncCurrentPage();
     return $this;
   }
 
-  // =========================================================================
-  // Getters
-  // =========================================================================
+  /** Set the validated page size within the configured maximum. */
+  public function setPerPage(int $per_page):static {
+    if ($per_page < 1 || $per_page > $this->_pagination_max_per_page) {
+      throw new InvalidArgumentException('Page size must be within the configured maximum.');
+    }
+    PaginationInput::assertOffsetSafe($this->_pagination_requested_page, $per_page);
+    $this->_pagination_per_page = $per_page;
+    $this->_paginationSyncCurrentPage();
+    return $this;
+  }
 
   /**
-   * Get current page number.
+   * Configure the maximum page size. Lowering it clamps the existing page size
+   * to the new policy before synchronizing page boundaries.
    */
+  public function setMaxPerPage(int $max_per_page):static {
+    if ($max_per_page < 1) {
+      throw new InvalidArgumentException('Maximum page size must be greater than zero.');
+    }
+
+    $per_page = \min($this->_pagination_per_page, $max_per_page);
+    PaginationInput::assertOffsetSafe($this->_pagination_requested_page, $per_page);
+    $this->_pagination_max_per_page = $max_per_page;
+    $this->_pagination_per_page = $per_page;
+    $this->_paginationSyncCurrentPage();
+    return $this;
+  }
+
+  /** Set a non-negative total and clamp the effective page if necessary. */
+  public function setTotalCount(int $count):static {
+    if ($count < 0) {
+      throw new InvalidArgumentException('Total item count must not be negative.');
+    }
+    $this->_pagination_total_count = $count;
+    $this->_paginationSyncCurrentPage();
+    return $this;
+  }
+
+  /** Effective page after applying the current total-count boundary. */
   public function currentPage():int {
-    return $this->_current_page;
+    return $this->_pagination_current_page;
   }
 
-  /**
-   * Get items per page.
-   */
+  /** Original requested page, retained for redirect/404 policy decisions. */
+  public function requestedPage():int {
+    return $this->_pagination_requested_page;
+  }
+
+  public function wasPageClamped():bool {
+    return $this->_pagination_requested_page !== $this->_pagination_current_page;
+  }
+
+  public function isRequestedPageValid():bool {
+    return $this->isValidPage($this->_pagination_requested_page);
+  }
+
   public function perPage():int {
-    return $this->_per_page;
+    return $this->_pagination_per_page;
   }
 
-  /**
-   * Get total item count.
-   */
+  /** Direct prepared-query limit value. */
+  public function limit():int {
+    return $this->_pagination_per_page;
+  }
+
+  public function maxPerPage():int {
+    return $this->_pagination_max_per_page;
+  }
+
   public function totalCount():int {
-    return $this->_total_count;
+    return $this->_pagination_total_count;
   }
 
-  // =========================================================================
-  // Calculations
-  // =========================================================================
-
-  /**
-   * Get SQL OFFSET value.
-   */
+  /** Overflow-safe SQL offset for the effective page. */
   public function offset():int {
-    return ($this->_current_page - 1) * $this->_per_page;
+    PaginationInput::assertOffsetSafe($this->_pagination_current_page, $this->_pagination_per_page);
+    return ($this->_pagination_current_page - 1) * $this->_pagination_per_page;
   }
 
-  /**
-   * Get total number of pages.
-   */
+  /** Integer-only total-page calculation. Empty collections have zero pages. */
   public function totalPages():int {
-    if ($this->_per_page <= 0) {
+    if ($this->_pagination_total_count === 0) {
       return 0;
     }
-    return (int)\ceil($this->_total_count / $this->_per_page);
+
+    $pages = \intdiv($this->_pagination_total_count, $this->_pagination_per_page);
+    return $this->_pagination_total_count % $this->_pagination_per_page === 0
+      ? $pages
+      : $pages + 1;
   }
 
-  /**
-   * Get previous page number.
-   */
   public function previousPage():int {
-    return \max(1, $this->_current_page - 1);
+    return \max(1, $this->_pagination_current_page - 1);
   }
 
-  /**
-   * Get next page number.
-   */
   public function nextPage():int {
-    return \min($this->totalPages(), $this->_current_page + 1);
+    $total = $this->totalPages();
+    if ($total === 0) {
+      return 1;
+    }
+    return $this->_pagination_current_page < $total
+      ? $this->_pagination_current_page + 1
+      : $total;
   }
 
-  /**
-   * Get first item number on current page (1-indexed).
-   */
   public function itemStart():int {
-    if ($this->_total_count === 0) {
-      return 0;
-    }
-    return $this->offset() + 1;
+    return $this->_pagination_total_count === 0 ? 0 : $this->offset() + 1;
   }
 
-  /**
-   * Get last item number on current page.
-   */
   public function itemEnd():int {
-    if ($this->_total_count === 0) {
+    if ($this->_pagination_total_count === 0) {
       return 0;
     }
-    return \min($this->_total_count, $this->offset() + $this->_per_page);
+
+    $offset = $this->offset();
+    $remaining = $this->_pagination_total_count - $offset;
+    return $offset + \min($this->_pagination_per_page, $remaining);
   }
 
-  /**
-   * Get item range as array [start, end].
-   *
-   * @return array{0: int, 1: int}
-   */
+  /** @return array{0: int, 1: int} */
   public function itemRange():array {
     return [$this->itemStart(), $this->itemEnd()];
   }
 
-  // =========================================================================
-  // State Checks
-  // =========================================================================
-
-  /**
-   * Check if there are any results.
-   */
   public function isEmpty():bool {
-    return $this->_total_count === 0;
+    return $this->_pagination_total_count === 0;
   }
 
-  /**
-   * Check if there are results.
-   */
   public function isNotEmpty():bool {
-    return $this->_total_count > 0;
+    return !$this->isEmpty();
   }
 
-  /**
-   * Check if there are multiple pages.
-   */
   public function hasPages():bool {
     return $this->totalPages() > 1;
   }
 
-  /**
-   * Check if a previous page exists.
-   */
   public function hasPreviousPage():bool {
-    return $this->_current_page > 1;
+    return $this->_pagination_current_page > 1;
   }
 
-  /**
-   * Check if a next page exists.
-   */
   public function hasNextPage():bool {
-    return $this->_current_page < $this->totalPages();
+    return $this->_pagination_current_page < $this->totalPages();
   }
 
-  /**
-   * Check if on the first page.
-   */
   public function isFirstPage():bool {
-    return $this->_current_page === 1;
+    return $this->_pagination_current_page === 1;
   }
 
-  /**
-   * Check if on the last page.
-   */
+  /** Empty collections use virtual page 1, which is both first and last. */
   public function isLastPage():bool {
-    return $this->_current_page >= $this->totalPages();
+    $total = $this->totalPages();
+    return $total === 0 || $this->_pagination_current_page === $total;
   }
 
-  /**
-   * Check if page number is valid.
-   */
+  /** Empty collections accept only their virtual page 1. */
   public function isValidPage(int $page):bool {
-    return $page >= 1 && $page <= $this->totalPages();
+    if ($page < 1) {
+      return false;
+    }
+    $total = $this->totalPages();
+    return $total === 0 ? $page === 1 : $page <= $total;
   }
 
-  // =========================================================================
-  // Page Range for UI
-  // =========================================================================
-
   /**
-   * Get array of page numbers for pagination UI.
+   * Return a bounded UI page window; null represents an ellipsis.
    *
-   * Returns page numbers with null for ellipsis gaps.
-   *
-   * @param int $on_each_side Pages to show on each side of current.
-   * @return array<int|null> Page numbers, null represents ellipsis.
-   *
-   * @example
-   * ```php
-   * // Current page 5, total 10 pages, on_each_side=2
-   * $pages = $this->pageRange(2);
-   * // [1, null, 3, 4, 5, 6, 7, null, 10]
-   * ```
+   * @return list<int|null>
    */
   public function pageRange(int $on_each_side = 2):array {
-    $total = $this->totalPages();
+    if ($on_each_side < 0 || $on_each_side > 48) {
+      throw new InvalidArgumentException('Page range side must be between 0 and 48.');
+    }
 
+    $total = $this->totalPages();
     if ($total <= 1) {
       return $total === 1 ? [1] : [];
     }
 
-    // If total pages is small, show all
-    $window_size = ($on_each_side * 2) + 5; // sides + current + first + last + 2 ellipsis
+    $window_size = ($on_each_side * 2) + 5;
     if ($total <= $window_size) {
       return \range(1, $total);
     }
 
-    $current = $this->_current_page;
-    $pages = [];
-
-    // Always include first page
-    $pages[] = 1;
-
-    // Left side
-    $left_start = \max(2, $current - $on_each_side);
-    if ($left_start > 2) {
-      $pages[] = null; // Ellipsis
-    }
-
-    // Middle range
+    $current = $this->_pagination_current_page;
+    $pages = [1];
     $left = \max(2, $current - $on_each_side);
-    $right = \min($total - 1, $current + $on_each_side);
+    $right_boundary = $total - 1;
+    $right = $current >= $right_boundary - $on_each_side
+      ? $right_boundary
+      : $current + $on_each_side;
 
-    for ($i = $left; $i <= $right; $i++) {
-      $pages[] = $i;
+    if ($left > 2) {
+      $pages[] = null;
     }
-
-    // Right side
+    for ($page = $left; $page <= $right; $page++) {
+      $pages[] = $page;
+    }
     if ($right < $total - 1) {
-      $pages[] = null; // Ellipsis
+      $pages[] = null;
     }
-
-    // Always include last page
-    if ($total > 1) {
-      $pages[] = $total;
-    }
-
+    $pages[] = $total;
     return $pages;
   }
 
   /**
-   * Get simple array of all page numbers.
+   * Materialize all pages only within an explicit bound.
    *
-   * @return array<int>
+   * @return list<int>
    */
-  public function pages():array {
+  public function pages(int $maximum = self::MAX_MATERIALIZED_PAGES):array {
+    if ($maximum < 1 || $maximum > self::MAX_MATERIALIZED_PAGES) {
+      throw new InvalidArgumentException('Maximum materialized pages must be between 1 and 1000.');
+    }
+
     $total = $this->totalPages();
-    return $total > 0 ? \range(1, $total) : [];
+    if ($total > $maximum) {
+      throw new LengthException('Total pages exceed the materialization limit.');
+    }
+    return $total === 0 ? [] : \range(1, $total);
   }
 
-  // =========================================================================
-  // SQL Helpers
-  // =========================================================================
-
-  /**
-   * Get LIMIT clause for SQL.
-   *
-   * @return string "LIMIT X OFFSET Y"
-   */
+  /** Compatibility helper for already validated integer values. */
   public function limitClause():string {
-    return "LIMIT {$this->_per_page} OFFSET {$this->offset()}";
+    return "LIMIT {$this->_pagination_per_page} OFFSET {$this->offset()}";
   }
 
-  /**
-   * Get LIMIT and OFFSET as array.
-   *
-   * @return array{limit: int, offset: int}
-   */
+  /** @return array{limit: int, offset: int} */
   public function limitOffset():array {
-    return [
-      'limit'  => $this->_per_page,
-      'offset' => $this->offset(),
-    ];
+    return ['limit' => $this->_pagination_per_page, 'offset' => $this->offset()];
   }
 
-  // =========================================================================
-  // URL Helpers
-  // =========================================================================
-
   /**
-   * Build URL for a specific page.
+   * Build a page URL using an explicit base and allowlisted query map.
    *
-   * @param int $page Target page number.
-   * @param string|null $base_url Base URL (default: current URL).
-   * @param string $page_key Query parameter name for page.
-   * @return string
+   * @param array<string, scalar|null> $query
    */
   public function pageUrl(
     int $page,
     ?string $base_url = null,
-    string $page_key = 'page'
+    string $page_key = 'page',
+    array $query = []
   ):string {
-    if ($base_url === null) {
-      $base_url = \strtok($_SERVER['REQUEST_URI'] ?? '', '?') ?: '';
-    }
+    return PaginationUrlBuilder::forPage($page, $base_url, $page_key, $query);
+  }
 
-    $params = $_GET;
-    $params[$page_key] = $page;
+  /** @param array<string, scalar|null> $query */
+  public function previousPageUrl(
+    ?string $base_url = null,
+    string $page_key = 'page',
+    array $query = []
+  ):?string {
+    return $this->hasPreviousPage()
+      ? $this->pageUrl($this->previousPage(), $base_url, $page_key, $query)
+      : null;
+  }
 
-    $query = \http_build_query($params);
-    return $base_url . ($query ? '?' . $query : '');
+  /** @param array<string, scalar|null> $query */
+  public function nextPageUrl(
+    ?string $base_url = null,
+    string $page_key = 'page',
+    array $query = []
+  ):?string {
+    return $this->hasNextPage()
+      ? $this->pageUrl($this->nextPage(), $base_url, $page_key, $query)
+      : null;
   }
 
   /**
-   * Get URL for previous page.
-   */
-  public function previousPageUrl(?string $base_url = null, string $page_key = 'page'):?string {
-    if (!$this->hasPreviousPage()) {
-      return null;
-    }
-    return $this->pageUrl($this->previousPage(), $base_url, $page_key);
-  }
-
-  /**
-   * Get URL for next page.
-   */
-  public function nextPageUrl(?string $base_url = null, string $page_key = 'page'):?string {
-    if (!$this->hasNextPage()) {
-      return null;
-    }
-    return $this->pageUrl($this->nextPage(), $base_url, $page_key);
-  }
-
-  // =========================================================================
-  // Export
-  // =========================================================================
-
-  /**
-   * Get pagination metadata as array.
-   *
-   * Useful for API responses.
-   *
-   * @return array
+   * @return array{
+   *   current_page: int,
+   *   requested_page: int,
+   *   requested_page_valid: bool,
+   *   page_was_clamped: bool,
+   *   per_page: int,
+   *   total: int,
+   *   total_pages: int,
+   *   from: int,
+   *   to: int,
+   *   has_more: bool,
+   *   is_first_page: bool,
+   *   is_last_page: bool
+   * }
    */
   public function paginationToArray():array {
+    return $this->_paginationMetadataArray();
+  }
+
+  /**
+   * Build candidate metadata without dispatching through a consumer override.
+   *
+   * @return array{
+   *   current_page: int,
+   *   requested_page: int,
+   *   requested_page_valid: bool,
+   *   page_was_clamped: bool,
+   *   per_page: int,
+   *   total: int,
+   *   total_pages: int,
+   *   from: int,
+   *   to: int,
+   *   has_more: bool,
+   *   is_first_page: bool,
+   *   is_last_page: bool
+   * }
+   */
+  private function _paginationMetadataArray():array {
     return [
-      'current_page'   => $this->_current_page,
-      'per_page'       => $this->_per_page,
-      'total'          => $this->_total_count,
-      'total_pages'    => $this->totalPages(),
-      'from'           => $this->itemStart(),
-      'to'             => $this->itemEnd(),
-      'has_more'       => $this->hasNextPage(),
-      'is_first_page'  => $this->isFirstPage(),
-      'is_last_page'   => $this->isLastPage(),
+      'current_page' => $this->_pagination_current_page,
+      'requested_page' => $this->_pagination_requested_page,
+      'requested_page_valid' => $this->isRequestedPageValid(),
+      'page_was_clamped' => $this->wasPageClamped(),
+      'per_page' => $this->_pagination_per_page,
+      'total' => $this->_pagination_total_count,
+      'total_pages' => $this->totalPages(),
+      'from' => $this->itemStart(),
+      'to' => $this->itemEnd(),
+      'has_more' => $this->hasNextPage(),
+      'is_first_page' => $this->isFirstPage(),
+      'is_last_page' => $this->isLastPage(),
     ];
   }
 
   /**
-   * Get pagination metadata for API response (links included).
-   *
-   * @param string|null $base_url Base URL for links.
-   * @param string $page_key Query parameter name for page.
-   * @return array
+   * @param array<string, scalar|null> $query
+   * @return array{
+   *   current_page: int,
+   *   requested_page: int,
+   *   requested_page_valid: bool,
+   *   page_was_clamped: bool,
+   *   per_page: int,
+   *   total: int,
+   *   total_pages: int,
+   *   from: int,
+   *   to: int,
+   *   has_more: bool,
+   *   is_first_page: bool,
+   *   is_last_page: bool,
+   *   links: array{first: string, last: string|null, prev: string|null, next: string|null}
+   * }
    */
-  public function paginationMeta(?string $base_url = null, string $page_key = 'page'):array {
-    $meta = $this->paginationToArray();
-
+  public function paginationMeta(
+    ?string $base_url = null,
+    string $page_key = 'page',
+    array $query = []
+  ):array {
+    $meta = $this->_paginationMetadataArray();
     $meta['links'] = [
-      'first' => $this->pageUrl(1, $base_url, $page_key),
-      'last'  => $this->totalPages() > 0 ? $this->pageUrl($this->totalPages(), $base_url, $page_key) : null,
-      'prev'  => $this->previousPageUrl($base_url, $page_key),
-      'next'  => $this->nextPageUrl($base_url, $page_key),
+      'first' => $this->pageUrl(1, $base_url, $page_key, $query),
+      'last' => $this->totalPages() > 0
+        ? $this->pageUrl($this->totalPages(), $base_url, $page_key, $query)
+        : null,
+      'prev' => $this->previousPageUrl($base_url, $page_key, $query),
+      'next' => $this->nextPageUrl($base_url, $page_key, $query),
     ];
-
     return $meta;
+  }
+
+  private function _paginationSyncCurrentPage():void {
+    $total = $this->totalPages();
+    $this->_pagination_current_page = $total === 0
+      ? 1
+      : \min($this->_pagination_requested_page, $total);
+    $this->_paginationSyncLegacyState();
+  }
+
+  private function _paginationSyncLegacyState():void {
+    $this->_current_page = $this->_pagination_current_page;
+    $this->_per_page = $this->_pagination_per_page;
+    $this->_total_count = $this->_pagination_total_count;
   }
 }
